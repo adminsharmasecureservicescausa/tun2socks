@@ -2,20 +2,21 @@ package engine
 
 import (
 	"errors"
-	"fmt"
 	"net"
+	"os/exec"
 	"sync"
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/google/shlex"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
-	"github.com/xjasonlyu/tun2socks/v2/component/dialer"
 	"github.com/xjasonlyu/tun2socks/v2/core"
+	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
 	"github.com/xjasonlyu/tun2socks/v2/core/device"
 	"github.com/xjasonlyu/tun2socks/v2/core/option"
-	"github.com/xjasonlyu/tun2socks/v2/engine/mirror"
+	"github.com/xjasonlyu/tun2socks/v2/dialer"
 	"github.com/xjasonlyu/tun2socks/v2/log"
 	"github.com/xjasonlyu/tun2socks/v2/proxy"
 	"github.com/xjasonlyu/tun2socks/v2/restapi"
@@ -36,21 +37,10 @@ var (
 
 	// _defaultStack holds the default stack for the engine.
 	_defaultStack *stack.Stack
+
+	// _icmpHandler holds the custom ICMP handler for the engine.
+	_icmpHandler adapter.NetworkHandler
 )
-
-// Start starts the default engine up.
-func Start() {
-	if err := start(); err != nil {
-		log.Fatalf("[ENGINE] failed to start: %v", err)
-	}
-}
-
-// Stop shuts the default engine down.
-func Stop() {
-	if err := stop(); err != nil {
-		log.Fatalf("[ENGINE] failed to stop: %v", err)
-	}
-}
 
 // Insert loads *Key to the default engine.
 func Insert(k *Key) {
@@ -59,8 +49,18 @@ func Insert(k *Key) {
 	_engineMu.Unlock()
 }
 
-func start() error {
+// SetICMPHandler sets the custom ICMP handler for the default engine.
+func SetICMPHandler(h adapter.NetworkHandler) {
 	_engineMu.Lock()
+	_icmpHandler = h
+	_engineMu.Unlock()
+}
+
+// Start starts the default engine up.
+func Start() error {
+	_engineMu.Lock()
+	defer _engineMu.Unlock()
+
 	if _defaultKey == nil {
 		return errors.New("empty key")
 	}
@@ -74,20 +74,48 @@ func start() error {
 			return err
 		}
 	}
-	_engineMu.Unlock()
 	return nil
 }
 
-func stop() (err error) {
+// StartOrFatal starts the default engine up, and exits the
+// process if it fails.
+func StartOrFatal() {
+	if err := Start(); err != nil {
+		log.Fatalf("[ENGINE] failed to start: %v", err)
+	}
+}
+
+// Stop shuts the default engine down.
+func Stop() error {
 	_engineMu.Lock()
 	if _defaultDevice != nil {
-		err = _defaultDevice.Close()
+		_defaultDevice.Close()
 	}
 	if _defaultStack != nil {
 		_defaultStack.Close()
 		_defaultStack.Wait()
 	}
 	_engineMu.Unlock()
+	return nil
+}
+
+// StopOrFatal shuts the default engine down, and exits the
+// process if it fails.
+func StopOrFatal() {
+	if err := Stop(); err != nil {
+		log.Fatalf("[ENGINE] failed to stop: %v", err)
+	}
+}
+
+func execCommand(cmd string) error {
+	parts, err := shlex.Split(cmd)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return errors.New("empty command")
+	}
+	_, err = exec.Command(parts[0], parts[1:]...).Output()
 	return err
 }
 
@@ -96,20 +124,22 @@ func general(k *Key) error {
 	if err != nil {
 		return err
 	}
-	log.SetLevel(level)
+	log.SetLogger(log.Must(log.NewLeveled(level)))
+
+	// Reset default dialer before registering options.
+	dialer.Reset()
 
 	if k.Interface != "" {
 		iface, err := net.InterfaceByName(k.Interface)
 		if err != nil {
 			return err
 		}
-		dialer.DefaultInterfaceName.Store(iface.Name)
-		dialer.DefaultInterfaceIndex.Store(int32(iface.Index))
+		dialer.RegisterSockOpt(dialer.WithBindToInterface(iface))
 		log.Infof("[DIALER] bind to interface: %s", k.Interface)
 	}
 
 	if k.Mark != 0 {
-		dialer.DefaultRoutingMark.Store(int32(k.Mark))
+		dialer.RegisterSockOpt(dialer.WithRoutingMark(k.Mark))
 		log.Infof("[DIALER] set fwmark: %#x", k.Mark)
 	}
 
@@ -117,7 +147,7 @@ func general(k *Key) error {
 		if k.UDPTimeout < time.Second {
 			return errors.New("invalid udp timeout value")
 		}
-		tunnel.SetUDPTimeout(k.UDPTimeout)
+		tunnel.T().SetUDPTimeout(k.UDPTimeout)
 	}
 	return nil
 }
@@ -143,7 +173,7 @@ func restAPI(k *Key) error {
 
 		go func() {
 			if err := restapi.Start(host, token); err != nil {
-				log.Warnf("[RESTAPI] failed to start: %v", err)
+				log.Errorf("[RESTAPI] failed to start: %v", err)
 			}
 		}()
 		log.Infof("[RESTAPI] serve at: %s", u)
@@ -159,13 +189,35 @@ func netstack(k *Key) (err error) {
 		return errors.New("empty device")
 	}
 
-	if _defaultProxy, err = parseProxy(k.Proxy); err != nil {
-		return
+	if k.TUNPreUp != "" {
+		log.Infof("[TUN] pre-execute command: `%s`", k.TUNPreUp)
+		if preUpErr := execCommand(k.TUNPreUp); preUpErr != nil {
+			log.Errorf("[TUN] failed to pre-execute: %s: %v", k.TUNPreUp, preUpErr)
+		}
 	}
-	proxy.SetDialer(_defaultProxy)
+
+	defer func() {
+		if k.TUNPostUp == "" || err != nil {
+			return
+		}
+		log.Infof("[TUN] post-execute command: `%s`", k.TUNPostUp)
+		if postUpErr := execCommand(k.TUNPostUp); postUpErr != nil {
+			log.Errorf("[TUN] failed to post-execute: %s: %v", k.TUNPostUp, postUpErr)
+		}
+	}()
+
+	multicastGroups, err := parseMulticastGroups(k.MulticastGroups)
+	if err != nil {
+		return err
+	}
+
+	if _defaultProxy, err = parseProxy(k.Proxy); err != nil {
+		return err
+	}
+	tunnel.T().SetProxy(_defaultProxy)
 
 	if _defaultDevice, err = parseDevice(k.Device, uint32(k.MTU)); err != nil {
-		return
+		return err
 	}
 
 	var opts []option.Option
@@ -191,19 +243,14 @@ func netstack(k *Key) (err error) {
 
 	if _defaultStack, err = core.CreateStack(&core.Config{
 		LinkEndpoint:     _defaultDevice,
-		TransportHandler: &mirror.Tunnel{},
-		PrintFunc: func(format string, v ...any) {
-			log.Warnf("[STACK] %s", fmt.Sprintf(format, v...))
-		},
-		Options: opts,
+		TransportHandler: tunnel.T(),
+		ICMPHandler:      _icmpHandler,
+		MulticastGroups:  multicastGroups,
+		Options:          opts,
 	}); err != nil {
-		return
+		return err
 	}
 
-	log.Infof(
-		"[STACK] %s://%s <-> %s://%s",
-		_defaultDevice.Type(), _defaultDevice.Name(),
-		_defaultProxy.Proto(), _defaultProxy.Addr(),
-	)
+	log.Infof("[STACK] %s <-> %s", k.Device, k.Proxy)
 	return nil
 }

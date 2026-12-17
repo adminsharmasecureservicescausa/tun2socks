@@ -7,8 +7,9 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"syscall"
 
-	"gvisor.dev/gvisor/pkg/bufferv2"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -110,7 +111,7 @@ func (e *Endpoint) dispatchLoop(cancel context.CancelFunc) {
 		}
 
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: bufferv2.MakeWithData(data[offset : offset+n]),
+			Payload: buffer.MakeWithData(data[offset : offset+n]),
 		})
 
 		switch header.IPVersion(data[offset:]) {
@@ -142,7 +143,18 @@ func (e *Endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	buf := pkt.ToBuffer()
 	defer buf.Release()
 	if e.offset != 0 {
-		v := bufferv2.NewViewWithData(make([]byte, e.offset))
+		v := buffer.NewViewWithData(make([]byte, e.offset))
+		// On macOS/iOS, TUN devices require a 4-byte header with the
+		// address family in byte 3 (AF_INET=2, AF_INET6=30).
+		// Without this, the kernel drops the outbound packet.
+		if e.offset >= 4 {
+			switch pkt.NetworkProtocolNumber {
+			case header.IPv4ProtocolNumber:
+				v.AsSlice()[3] = syscall.AF_INET
+			case header.IPv6ProtocolNumber:
+				v.AsSlice()[3] = syscall.AF_INET6
+			}
+		}
 		_ = buf.Prepend(v)
 	}
 
