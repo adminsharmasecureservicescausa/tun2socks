@@ -1,6 +1,8 @@
-.github
+.github/
 .gitignore
+.golangci.yml
 
 # Other
-build/*
-docs/*
+docs/
+build/
+tests/

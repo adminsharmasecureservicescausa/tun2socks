@@ -52,6 +52,11 @@ run() {
   create_table
   config_route
 
+  if [ "$IPTABLES_LEGACY" = 1 ]; then
+    # switch to legacy iptables
+    export PATH="/usr/local/sbin/.iptables-legacy:$PATH"
+  fi
+
   # execute extra commands
   if [ -n "$EXTRA_COMMANDS" ]; then
     sh -c "$EXTRA_COMMANDS"
@@ -79,6 +84,10 @@ run() {
 
   if [ "$TCP_AUTO_TUNING" = 1 ]; then
     ARGS="$ARGS --tcp-auto-tuning"
+  fi
+
+  if [ -n "$MULTICAST_GROUPS" ]; then
+    ARGS="$ARGS --multicast-groups $MULTICAST_GROUPS"
   fi
 
   exec tun2socks \
