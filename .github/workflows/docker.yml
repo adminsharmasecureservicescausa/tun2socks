@@ -1,12 +1,6 @@
 name: Publish Docker Image
 
-on:
-  push:
-    branches:
-      - 'main'
-    tags:
-      - '*'
-
+on: workflow_dispatch
 permissions:
   contents: read
   packages: write
